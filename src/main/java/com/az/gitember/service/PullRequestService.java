@@ -7,9 +7,12 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 import java.net.URI;
+import java.net.URISyntaxException;
+import java.net.URLDecoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -41,7 +44,7 @@ public class PullRequestService {
         Host host = detectHost(remoteUrl);
         if (host == Host.UNKNOWN) return Collections.emptyList();
 
-        String token = resolveToken(accessToken, host);
+        String token = resolveToken(accessToken, remoteUrl, host);
 
         try {
             return switch (host) {
@@ -71,9 +74,18 @@ public class PullRequestService {
         return Host.UNKNOWN;
     }
 
-    /** Project token first; fall back to well-known environment variable. */
-    private static String resolveToken(String projectToken, Host host) {
+    /**
+     * Resolves the access token to use, with the following priority:
+     * 1. Explicitly provided project token
+     * 2. Token embedded in the remote URL (user-info section)
+     * 3. Well-known environment variable
+     */
+    private static String resolveToken(String projectToken, String remoteUrl, Host host) {
         if (projectToken != null && !projectToken.isBlank()) return projectToken;
+
+        String urlToken = extractTokenFromUrl(remoteUrl);
+        if (urlToken != null && !urlToken.isBlank()) return urlToken;
+
         return switch (host) {
             case GITHUB       -> System.getenv("GITHUB_TOKEN");
             case GITLAB       -> System.getenv("GITLAB_TOKEN");
@@ -82,6 +94,43 @@ public class PullRequestService {
             case AZURE_DEVOPS -> System.getenv("AZURE_DEVOPS_TOKEN");
             default           -> null;
         };
+    }
+
+    /**
+     * Extracts an access token from the user-info section of a remote URL.
+     *
+     * <p>Supported forms:
+     * <ul>
+     *   <li>{@code https://token@host/repo.git} — single value (token as username)</li>
+     *   <li>{@code https://user:password@host/repo.git} — password field used as token</li>
+     *   <li>{@code https://:token@host/repo.git} — empty username, token as password</li>
+     * </ul>
+     *
+     * @return the extracted token, or {@code null} if no token is found
+     */
+    private static String extractTokenFromUrl(String url) {
+        if (url == null || url.isBlank()) return null;
+        try {
+            URI uri = new URI(url);
+            String userInfo = uri.getUserInfo();
+            if (userInfo == null || userInfo.isBlank()) return null;
+
+            int colon = userInfo.indexOf(':');
+            if (colon >= 0) {
+                String pass = userInfo.substring(colon + 1);
+                if (!pass.isBlank()) {
+                    return URLDecoder.decode(pass, StandardCharsets.UTF_8);
+                }
+                String user = userInfo.substring(0, colon);
+                if (!user.isBlank()) {
+                    return URLDecoder.decode(user, StandardCharsets.UTF_8);
+                }
+            } else {
+                return URLDecoder.decode(userInfo, StandardCharsets.UTF_8);
+            }
+        } catch (URISyntaxException ignored) {
+        }
+        return null;
     }
 
     // ---- URL parsing ----
@@ -298,7 +347,7 @@ public class PullRequestService {
         if (remoteUrl == null || remoteUrl.isBlank()) return Collections.emptyList();
 
         Host host = detectHost(remoteUrl);
-        String token = resolveToken(accessToken, host);
+        String token = resolveToken(accessToken, remoteUrl, host);
 
         try {
             return switch (host) {
@@ -443,6 +492,8 @@ public class PullRequestService {
         if (u.contains("visualstudio.com")) {
             int schemeEnd = u.indexOf("://");
             String rest = schemeEnd >= 0 ? u.substring(schemeEnd + 3) : u;
+            int at = rest.indexOf('@');
+            if (at >= 0) rest = rest.substring(at + 1);
             int dot = rest.indexOf(".visualstudio.com");
             if (dot < 0) return null;
             String org  = rest.substring(0, dot);
